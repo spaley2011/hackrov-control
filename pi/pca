@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+DIR="$(dirname "$(readlink -f "$0")")"
+PY="${PCA_PY:-$HOME/pwmtest/bin/python}"
+case "$1" in
+  estop)     pinctrl set 17 op dh; echo "OE high: outputs disabled" ;;
+  release)   pinctrl set 17 op dl; echo "OE low: outputs enabled" ;;
+  scan-i2c)  sudo i2cdetect -y 1 ;;
+  calibrate) shift; exec "$PY" "$DIR/pca_cal.py" "$@" ;;
+  esc)       shift; exec "$PY" "$DIR/pca_esc.py" "$@" ;;
+  *)         exec "$PY" "$DIR/pca_tester.py" "$@" ;;
+esac

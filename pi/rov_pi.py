@@ -1,0 +1,122 @@
+#!/usr/bin/env python3
+"""ROV receiver. Runs on the Pi.
+
+Receives 6 thruster pulse widths from rov_topside.py over UDP and writes them
+to the PCA9685 (pca_tester.Rig). All mixing happens on the laptop.
+
+Packet: "FL,FR,RL,RR,V1,V2" in microseconds, e.g. "1500,1500,1500,1500,1600,1600"
+Pulses are capped at 1100-1900 us no matter what arrives.
+If no valid packet arrives for FAILSAFE_S, every thruster goes to neutral.
+
+Claw servos are not handled yet.
+RUN WITH PROPS REMOVED until every thruster's direction has been checked.
+"""
+import math, socket, time
+from pca_tester import Rig
+
+# ------------------------------------------------------------------ config
+# PCA9685 channels -- NOT DECIDED YET, set these to match the wiring.
+# Order must match the packet order from the laptop.
+THRUSTERS = ["FL", "FR", "RL", "RR", "V1", "V2"]
+CHANNELS = {"FL": 0, "FR": 1, "RL": 2, "RR": 3, "V1": 4, "V2": 5}
+
+PORT = 5005
+NEUTRAL_US = 1500
+LIMIT_US = (1100, 1900)   # Blue Robotics Basic ESC range; nothing goes outside this
+FAILSAFE_S = 0.3          # no packet for this long -> all thrusters neutral
+ARM_S = 3                 # hold neutral this long at startup so the ESCs arm
+LOOP_S = 0.02             # 50 Hz, same rate as the PWM itself
+PRINT_S = 0.5             # status line every half second
+# -------------------------------------------------------------------------
+
+
+def parse(data):
+    """'1500,1500,...' (6 values) -> list of pulses, or None if the packet is bad."""
+    try:
+        vals = [float(x) for x in data.decode().strip().split(",")]
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if len(vals) != len(THRUSTERS) or not all(math.isfinite(v) for v in vals):
+        return None
+    return [max(LIMIT_US[0], min(LIMIT_US[1], round(v))) for v in vals]
+
+
+def main():
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind(("0.0.0.0", PORT))
+    sock.setblocking(False)
+
+    rig = Rig(*LIMIT_US)
+    rig.limits = {}                          # ignore the servo calibration file
+    cur = {n: NEUTRAL_US for n in THRUSTERS}
+    written = {}
+
+    def write():
+        for n, us in cur.items():
+            if written.get(n) != us:         # only talk to the board when something changed
+                rig.set_us(CHANNELS[n], us)
+                written[n] = us
+
+    try:
+        write()                              # neutral is written BEFORE outputs are enabled
+        rig.enable()
+        print(f"Holding neutral for {ARM_S} s so the ESCs arm...")
+        time.sleep(ARM_S)
+        while True:                          # throw away anything sent while arming
+            try:
+                sock.recvfrom(1024)
+            except BlockingIOError:
+                break
+        print(f"Listening on UDP port {PORT}. Ctrl+C to stop.")
+
+        last_rx = 0.0
+        failsafe = True
+        last_print = time.monotonic()
+
+        while True:
+            # Read everything waiting; keep only the newest valid packet.
+            while True:
+                try:
+                    data, _ = sock.recvfrom(1024)
+                except BlockingIOError:
+                    break
+                p = parse(data)
+                if p:
+                    cur = dict(zip(THRUSTERS, p))
+                    last_rx = time.monotonic()
+
+            now = time.monotonic()
+            if now - last_rx > FAILSAFE_S:
+                if not failsafe:
+                    print("FAILSAFE: no packets from topside, thrusters to neutral")
+                failsafe = True
+                cur = {n: NEUTRAL_US for n in THRUSTERS}
+            elif failsafe:
+                print("Link OK")
+                failsafe = False
+
+            write()
+
+            if now - last_print >= PRINT_S:
+                last_print = now
+                tag = "FAILSAFE" if failsafe else "ok"
+                print(f"[{tag}] " + "  ".join(f"{n}:{cur[n]}" for n in THRUSTERS))
+
+            time.sleep(LOOP_S)
+
+    except KeyboardInterrupt:
+        print("\nStopping...")
+    finally:
+        try:
+            cur = {n: NEUTRAL_US for n in THRUSTERS}
+            written.clear()
+            write()
+            time.sleep(0.5)
+        except Exception:
+            pass
+        rig.shutdown()                       # all channels off, OE latched high
+        sock.close()
+
+
+if __name__ == "__main__":
+    main()
