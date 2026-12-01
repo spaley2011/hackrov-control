@@ -2,7 +2,9 @@
 r"""ROV topside. Runs on the laptop.
 
 Reads the Xbox controller, mixes it for the 6 thrusters and sends the pulse
-widths to the Pi (rov_pi.py). The Pi caps pulses at 1100-1900 us and goes to
+widths to the Pi (rov_pi.py) as PWM duty cycle %: 7.5% = 1500 us = neutral
+(each % is a share of the 20 ms, 50 Hz period). The Pi caps duty at 5.5-9.5%
+(1100-1900 us) and goes to
 neutral if packets stop for 0.3 s.
 
 Thruster layout (top view, front is up):
@@ -33,11 +35,12 @@ THRUSTERS = ["FL", "FR", "RL", "RR", "V1", "V2"]
 # Set True for any thruster that runs the other way (counter-rotating prop, flipped mount).
 # Corner thrusters should push the ROV forward, vertical ones should push it up.
 REVERSED = {"FL": False, "FR": False, "RL": False, "RR": False, "V1": False, "V2": False}
-NEUTRAL_US = 1500
-LIMIT_US = (1100, 1900)   # Blue Robotics Basic ESC range
-FAST_SPAN_US = 200        # pulse offset per full stick, fast mode (last year's 200)
-SLOW_SPAN_US = 50         # same, slow mode (last year's 50)
-SLEW_US_PER_S = 2000      # max pulse change per second (last year: 20 us per 10 ms)
+# All values are PWM duty cycle in % of the 20 ms period (1% = 200 us).
+NEUTRAL_PCT = 7.5         # 1500 us
+LIMIT_PCT = (5.5, 9.5)    # 1100-1900 us, Blue Robotics Basic ESC range
+FAST_SPAN_PCT = 1.0       # duty offset per full stick, fast mode (200 us, last year's 200)
+SLOW_SPAN_PCT = 0.25      # same, slow mode (50 us, last year's 50)
+SLEW_PCT_PER_S = 10.0     # max duty change per second (2000 us/s, last year: 20 us per 10 ms)
 
 # ---- controller map: last year's (Xbox over Bluetooth on Mac). Check with --raw. ----
 AXIS_STRAFE = 0
@@ -74,14 +77,14 @@ def mix(f, s, r, z):
     }
 
 
-def to_us(name, cmd, span):
+def to_pct(name, cmd, span):
     if REVERSED[name]:
         cmd = -cmd
-    return max(LIMIT_US[0], min(LIMIT_US[1], NEUTRAL_US + cmd * span))
+    return max(LIMIT_PCT[0], min(LIMIT_PCT[1], NEUTRAL_PCT + cmd * span))
 
 
 def send(sock, pulses):
-    msg = ",".join(str(round(pulses[n])) for n in THRUSTERS)
+    msg = ",".join(f"{pulses[n]:.3f}" for n in THRUSTERS)
     sock.sendto(msg.encode(), (PI_IP, PI_PORT))
 
 
@@ -113,7 +116,7 @@ def main():
         return
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    cur = {n: float(NEUTRAL_US) for n in THRUSTERS}
+    cur = {n: NEUTRAL_PCT for n in THRUSTERS}
     fast, b_prev = True, 0
     last_t = last_print = time.monotonic()
     print(__doc__.split("Run with")[0].split("Controls:")[1])
@@ -136,11 +139,11 @@ def main():
 
             # Mix, then ramp each thruster toward its target.
             now = time.monotonic()
-            step = SLEW_US_PER_S * (now - last_t)
+            step = SLEW_PCT_PER_S * (now - last_t)
             last_t = now
-            span = FAST_SPAN_US if fast else SLOW_SPAN_US
+            span = FAST_SPAN_PCT if fast else SLOW_SPAN_PCT
             for n, c in mix(f, s, r, z).items():
-                target = to_us(n, c, span)
+                target = to_pct(n, c, span)
                 cur[n] += max(-step, min(step, target - cur[n]))
 
             send(sock, cur)
@@ -148,7 +151,7 @@ def main():
             if now - last_print >= 0.5:
                 last_print = now
                 print(f"[{'FAST' if fast else 'slow'}] "
-                      + "  ".join(f"{n}:{cur[n]:.0f}" for n in THRUSTERS))
+                      + "  ".join(f"{n}:{cur[n]:.2f}%" for n in THRUSTERS))
 
             time.sleep(1 / SEND_HZ)
 
@@ -157,7 +160,7 @@ def main():
     finally:
         # Stop explicitly; the Pi's failsafe also stops everything if this never arrives.
         for _ in range(3):
-            send(sock, {n: NEUTRAL_US for n in THRUSTERS})
+            send(sock, {n: NEUTRAL_PCT for n in THRUSTERS})
             time.sleep(0.02)
         sock.close()
         print("Stopped.")

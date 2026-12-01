@@ -4,8 +4,11 @@
 Receives 6 thruster pulse widths from rov_topside.py over UDP and writes them
 to the PCA9685. All mixing happens on the laptop.
 
-Packet: "FL,FR,RL,RR,V1,V2" in microseconds, e.g. "1500,1500,1500,1500,1600,1600"
-Pulses are capped at 1100-1900 us no matter what arrives.
+Packet: "FL,FR,RL,RR,V1,V2" as PWM duty cycle in percent of the 20 ms (50 Hz) period,
+e.g. "7.500,7.500,7.500,7.500,8.000,8.000". 7.5% = 1500 us = neutral.
+Duty is capped at 5.5-9.5% (1100-1900 us) no matter what arrives.
+The PCA9685 is 12-bit: each channel's pulse is a count out of 4096 per period,
+so count = duty% / 100 * 4096 (1 count = 0.0244% = about 4.9 us).
 If no valid packet arrives for FAILSAFE_S, every thruster goes to neutral.
 
 Claw servos are not handled yet.
@@ -23,8 +26,8 @@ THRUSTERS = ["FL", "FR", "RL", "RR", "V1", "V2"]
 CHANNELS = {"FL": 0, "FR": 1, "RL": 2, "RR": 3, "V1": 4, "V2": 5}
 
 PORT = 5005
-NEUTRAL_US = 1500
-LIMIT_US = (1100, 1900)   # Blue Robotics Basic ESC range; nothing goes outside this
+NEUTRAL_PCT = 7.5         # 1500 us
+LIMIT_PCT = (5.5, 9.5)    # 1100-1900 us, Blue Robotics Basic ESC range; nothing goes outside this
 FAILSAFE_S = 0.3          # no packet for this long -> all thrusters neutral
 ARM_S = 3                 # hold neutral this long at startup so the ESCs arm
 LOOP_S = 0.02             # 50 Hz, same rate as the PWM itself
@@ -33,14 +36,13 @@ PRINT_S = 0.5             # status line every half second
 
 OE_PIN = 17               # PCA9685 output enable: high = all outputs off (e-stop)
 PWM_HZ = 50
-PERIOD_US = 1_000_000 / PWM_HZ
+PCA_STEPS = 4096          # PCA9685 PWM resolution (12-bit)
 
 
 class Rig:
     """PCA9685 driver. Outputs stay disabled (OE high) until enable()."""
 
-    def __init__(self, min_us, max_us):
-        self.min_us, self.max_us = min_us, max_us
+    def __init__(self):
         # active_high=False: .on() drives OE low (enabled), .off() drives it high (disabled)
         self.oe = OutputDevice(OE_PIN, active_high=False, initial_value=False)
         self.pca = PCA9685(busio.I2C(board.SCL, board.SDA))
@@ -48,9 +50,11 @@ class Rig:
         self.all_off()                       # clear any leftover pulses
         signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
 
-    def set_us(self, ch, us):
-        us = max(self.min_us, min(self.max_us, us))
-        self.pca.channels[ch].duty_cycle = int(us / PERIOD_US * 0xFFFF)
+    def set_count(self, ch, count):
+        """Write a 12-bit on-count (0-4095) to a channel.
+        The Adafruit library takes a 16-bit duty_cycle and shifts it right by 4
+        before writing the LEDn_OFF register over I2C, so shift left by 4 here."""
+        self.pca.channels[ch].duty_cycle = count << 4
 
     def enable(self):
         self.oe.on()
@@ -72,14 +76,22 @@ class Rig:
 
 
 def parse(data):
-    """'1500,1500,...' (6 values) -> list of pulses, or None if the packet is bad."""
+    """'7.5,7.5,...' (6 duty-cycle %) -> list of %, or None if the packet is bad."""
     try:
         vals = [float(x) for x in data.decode().strip().split(",")]
     except (UnicodeDecodeError, ValueError):
         return None
     if len(vals) != len(THRUSTERS) or not all(math.isfinite(v) for v in vals):
         return None
-    return [max(LIMIT_US[0], min(LIMIT_US[1], round(v))) for v in vals]
+    if not all(0 <= v <= 100 for v in vals):
+        return None   # not percentages (e.g. an old script sending 1500 us): ignore, don't cap to full power
+    return [max(LIMIT_PCT[0], min(LIMIT_PCT[1], v)) for v in vals]
+
+
+def pct_to_count(pct):
+    """Duty cycle % -> PCA9685 12-bit count, capped to the ESC range."""
+    pct = max(LIMIT_PCT[0], min(LIMIT_PCT[1], pct))
+    return round(pct / 100 * PCA_STEPS)
 
 
 def main():
@@ -87,15 +99,16 @@ def main():
     sock.bind(("0.0.0.0", PORT))
     sock.setblocking(False)
 
-    rig = Rig(*LIMIT_US)
-    cur = {n: NEUTRAL_US for n in THRUSTERS}
+    rig = Rig()
+    cur = {n: NEUTRAL_PCT for n in THRUSTERS}
     written = {}
 
     def write():
-        for n, us in cur.items():
-            if written.get(n) != us:         # only talk to the board when something changed
-                rig.set_us(CHANNELS[n], us)
-                written[n] = us
+        for n, pct in cur.items():
+            count = pct_to_count(pct)
+            if written.get(n) != count:      # only talk to the board when something changed
+                rig.set_count(CHANNELS[n], count)
+                written[n] = count
 
     try:
         write()                              # neutral is written BEFORE outputs are enabled
@@ -130,7 +143,7 @@ def main():
                 if not failsafe:
                     print("FAILSAFE: no packets from topside, thrusters to neutral")
                 failsafe = True
-                cur = {n: NEUTRAL_US for n in THRUSTERS}
+                cur = {n: NEUTRAL_PCT for n in THRUSTERS}
             elif failsafe:
                 print("Link OK")
                 failsafe = False
@@ -140,7 +153,7 @@ def main():
             if now - last_print >= PRINT_S:
                 last_print = now
                 tag = "FAILSAFE" if failsafe else "ok"
-                print(f"[{tag}] " + "  ".join(f"{n}:{cur[n]}" for n in THRUSTERS))
+                print(f"[{tag}] " + "  ".join(f"{n}:{cur[n]:.2f}%" for n in THRUSTERS))
 
             time.sleep(LOOP_S)
 
@@ -148,7 +161,7 @@ def main():
         print("\nStopping...")
     finally:
         try:
-            cur = {n: NEUTRAL_US for n in THRUSTERS}
+            cur = {n: NEUTRAL_PCT for n in THRUSTERS}
             written.clear()
             write()
             time.sleep(0.5)
