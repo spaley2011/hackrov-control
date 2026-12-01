@@ -2,7 +2,7 @@
 """ROV receiver. Runs on the Pi.
 
 Receives 6 thruster pulse widths from rov_topside.py over UDP and writes them
-to the PCA9685 (pca_tester.Rig). All mixing happens on the laptop.
+to the PCA9685. All mixing happens on the laptop.
 
 Packet: "FL,FR,RL,RR,V1,V2" in microseconds, e.g. "1500,1500,1500,1500,1600,1600"
 Pulses are capped at 1100-1900 us no matter what arrives.
@@ -11,8 +11,10 @@ If no valid packet arrives for FAILSAFE_S, every thruster goes to neutral.
 Claw servos are not handled yet.
 RUN WITH PROPS REMOVED until every thruster's direction has been checked.
 """
-import math, socket, time
-from pca_tester import Rig
+import math, signal, socket, subprocess, sys, time
+import board, busio
+from adafruit_pca9685 import PCA9685
+from gpiozero import OutputDevice
 
 # ------------------------------------------------------------------ config
 # PCA9685 channels -- NOT DECIDED YET, set these to match the wiring.
@@ -28,6 +30,45 @@ ARM_S = 3                 # hold neutral this long at startup so the ESCs arm
 LOOP_S = 0.02             # 50 Hz, same rate as the PWM itself
 PRINT_S = 0.5             # status line every half second
 # -------------------------------------------------------------------------
+
+OE_PIN = 17               # PCA9685 output enable: high = all outputs off (e-stop)
+PWM_HZ = 50
+PERIOD_US = 1_000_000 / PWM_HZ
+
+
+class Rig:
+    """PCA9685 driver. Outputs stay disabled (OE high) until enable()."""
+
+    def __init__(self, min_us, max_us):
+        self.min_us, self.max_us = min_us, max_us
+        # active_high=False: .on() drives OE low (enabled), .off() drives it high (disabled)
+        self.oe = OutputDevice(OE_PIN, active_high=False, initial_value=False)
+        self.pca = PCA9685(busio.I2C(board.SCL, board.SDA))
+        self.pca.frequency = PWM_HZ
+        self.all_off()                       # clear any leftover pulses
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
+
+    def set_us(self, ch, us):
+        us = max(self.min_us, min(self.max_us, us))
+        self.pca.channels[ch].duty_cycle = int(us / PERIOD_US * 0xFFFF)
+
+    def enable(self):
+        self.oe.on()
+
+    def all_off(self):
+        for ch in range(16):
+            self.pca.channels[ch].duty_cycle = 0
+
+    def shutdown(self):
+        try:
+            self.all_off()
+            self.oe.off()
+            self.pca.deinit()
+            self.oe.close()
+        finally:
+            # keep OE driven HIGH after exit so outputs stay disabled
+            subprocess.run(["pinctrl", "set", str(OE_PIN), "op", "dh"], check=False)
+            print("Outputs disabled (OE latched high).")
 
 
 def parse(data):
@@ -47,7 +88,6 @@ def main():
     sock.setblocking(False)
 
     rig = Rig(*LIMIT_US)
-    rig.limits = {}                          # ignore the servo calibration file
     cur = {n: NEUTRAL_US for n in THRUSTERS}
     written = {}
 

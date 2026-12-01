@@ -1,0 +1,6 @@
+# Pi (pi/rov_pi.py)
+adafruit-circuitpython-pca9685
+gpiozero
+
+# Laptop (topside/rov_topside.py)
+pygame>=2.5,<3.0

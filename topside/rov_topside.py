@@ -30,8 +30,7 @@ SEND_HZ = 50
 # ---- thrusters ----
 # Packet order; must match THRUSTERS in rov_pi.py.
 THRUSTERS = ["FL", "FR", "RL", "RR", "V1", "V2"]
-# Set True for any thruster that pushes the wrong way. Test each one alone on the Pi:
-#   ./pca esc interactive --ch <N>     then type 10, watch, type 0
+# Set True for any thruster that runs the other way (counter-rotating prop, flipped mount).
 # Corner thrusters should push the ROV forward, vertical ones should push it up.
 REVERSED = {"FL": False, "FR": False, "RL": False, "RR": False, "V1": False, "V2": False}
 NEUTRAL_US = 1500
